@@ -77,7 +77,12 @@ on.
 - Outbound writes derive deterministic `Idempotency-Key` headers from
   NanoClaw's outbox `deliveryId` (`nanoclaw-send:<deliveryId>:<chunk>`,
   `nanoclaw-upload:<deliveryId>:<index>`, `nanoclaw-file:<deliveryId>:<index>`),
-  preventing duplicate sends across NanoClaw delivery retries.
+  preventing duplicate sends across NanoClaw delivery retries. A cold DM's Space
+  is created with `nanoclaw-space:<platform>:<agent>:<peer>`, so a retry joins a
+  creation Photon accepted asynchronously instead of starting another.
+- An authorized inbound message gets a read receipt: a `message.read` send that
+  names the message as `parentMessageId` (key `nanoclaw-read:<messageId>`).
+  Typing is sent as `typing` message content and carries no key.
 
 ## Migrating from Photon 1.0 (`spectrum-ts`)
 

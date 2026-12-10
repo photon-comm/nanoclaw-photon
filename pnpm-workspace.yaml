@@ -10,3 +10,10 @@ onlyBuiltDependencies:
 # a no-op. New package versions must exist on the registry this many minutes
 # (4320 = 3 days) before pnpm will resolve them.
 minimumReleaseAge: 4320
+
+# Exact-version bypasses of the gate above; each needs human sign-off and is
+# removed once the version is older than minimumReleaseAge (docs/SECURITY.md).
+minimumReleaseAgeExclude:
+  # Approved by Claudia Wang 2026-12-10, ENG-7409: Photon removed the read and
+  # typing endpoints 0.9.0 calls. Published 2026-12-09; remove after 2026-12-12.
+  - '@photon-ai/api@0.12.0'

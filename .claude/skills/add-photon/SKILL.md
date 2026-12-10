@@ -43,7 +43,7 @@ import './photon.js';
 Install exact versions that satisfy NanoClaw's release-age policy:
 
 ```nc:dep
-@photon-ai/api@0.9.0
+@photon-ai/api@0.12.0
 socket.io-client@4.8.4
 ```
 

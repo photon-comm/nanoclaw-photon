@@ -63,14 +63,20 @@ export const PHOTON_SUPPORTED_PLATFORMS = ['imessage', 'sms', 'whatsapp_business
 export type PhotonPlatform = (typeof PHOTON_SUPPORTED_PLATFORMS)[number];
 
 const SUPPORTED_PLATFORM_SET: ReadonlySet<string> = new Set(PHOTON_SUPPORTED_PLATFORMS);
-const SIGNAL_CONTENT_TYPES: ReadonlySet<string> = new Set(['message.read', 'space.typing.update']);
+// Inbound frames that carry no turn for the agent: read receipts and typing
+// indicators (`typing` since the 2026-12 contract, `space.typing.update` before).
+const SIGNAL_CONTENT_TYPES: ReadonlySet<string> = new Set(['message.read', 'typing', 'space.typing.update']);
 const STALE_CONVERSATION_CODES: ReadonlySet<string> = new Set([
   'SPACE_NOT_FOUND',
   'SENDER_NOT_FOUND',
   'SPACE_NOT_SENDABLE',
   'SENDER_NOT_SENDABLE',
 ]);
-const NON_FATAL_SIGNAL_CODES: ReadonlySet<string> = new Set(['OPERATION_UNAVAILABLE', 'UNSUPPORTED_CONTENT']);
+const NON_FATAL_SIGNAL_CODES: ReadonlySet<string> = new Set([
+  'OPERATION_UNAVAILABLE',
+  'UNSUPPORTED_CONTENT',
+  'SHARED_LINE_GROUP_UNSUPPORTED',
+]);
 
 const DEFAULT_MAX_INLINE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_INBOUND_ATTACHMENTS_PER_MESSAGE = 8;
@@ -187,12 +193,17 @@ export interface PhotonUserItem {
   name?: string;
 }
 
+/** Optional `Idempotency-Key`; the SDK generates one when it is omitted. */
+interface PhotonIdempotencyHeaders {
+  idempotencyKey?: string;
+}
+
 export interface PhotonSdkClient {
   projects: {
     get(input: { path: { projectId: string } }): Promise<{ projectId: string; name: string }>;
     sendMessage(input: {
       path: { id: string };
-      headers: { 'idempotency-key': string };
+      headers?: PhotonIdempotencyHeaders;
       body: {
         spaceId: string;
         senderId: string;
@@ -202,28 +213,22 @@ export interface PhotonSdkClient {
     }): Promise<PhotonSentMessage>;
     uploadAttachment(input: {
       path: { id: string };
-      headers: { 'idempotency-key': string };
+      headers?: PhotonIdempotencyHeaders;
       body: Blob | File;
     }): Promise<PhotonAttachmentMeta>;
     getAttachment(input: { path: { id: string; attachmentId: string } }): Promise<PhotonAttachmentMeta>;
     downloadAttachment(input: { path: { id: string; attachmentId: string } }): Promise<Blob>;
-    setSpaceTyping(input: {
-      path: { id: string; spaceId: string };
-      body: { senderId: string; typing: boolean };
-    }): Promise<unknown>;
-    markMessageRead(input: {
-      path: { id: string; messageId: string };
-      headers: { 'idempotency-key': string };
-    }): Promise<unknown>;
     createOrGetUser(input: {
       path: { id: string };
       body: { handle: string; platform: string };
     }): Promise<PhotonUserItem>;
+    /** Resolves to undefined when Photon accepts the creation asynchronously (202). */
     createOrGetSpace(input: {
       path: { id: string };
-      headers: { 'idempotency-key': string };
+      query?: { actorId?: string };
+      headers?: PhotonIdempotencyHeaders;
       body: { platform: string; participantIds: string[] };
-    }): Promise<{ id: string; platform: string }>;
+    }): Promise<{ id: string; platform: string } | undefined>;
     listUsers(input: {
       path: { id: string };
       query?: { platform?: string; pageSize?: number; pageToken?: string };
@@ -690,9 +695,17 @@ function extractPartsContent(
     if (body) texts.push(body);
     return;
   }
-  if ((type === 'attachment' || type === 'voice') && asNonEmptyString(content.attachmentId)) {
-    attachments.push({ attachmentId: content.attachmentId as string, kind: type });
+  if ((type === 'attachment' || type === 'voice' || type === 'sticker') && asNonEmptyString(content.attachmentId)) {
+    attachments.push({ attachmentId: content.attachmentId as string, kind: type === 'voice' ? 'voice' : 'attachment' });
     return;
+  }
+  if (type === 'app') {
+    // iMessage app/link cards: the fallback text is what a client without the app shows.
+    const fallback = asNonEmptyString(content.fallbackText) ?? asNonEmptyString(content.url);
+    if (fallback) {
+      texts.push(fallback);
+      return;
+    }
   }
   if (type === 'reaction' && asNonEmptyString(content.reaction)) {
     texts.push(`[Reaction: ${content.reaction as string}]`);
@@ -789,7 +802,8 @@ export function parsePhotonInboundEvent(
   const createdAt = asNonEmptyString(message.createdAt);
   const parsedMs = createdAt ? Date.parse(createdAt) : NaN;
   const timestamp = Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString() : new Date().toISOString();
-  const senderName = asNonEmptyString(sentBy.name) ?? identity.senderHandle;
+  const senderName =
+    asNonEmptyString(asRecord(sentBy.metadata)?.displayName) ?? asNonEmptyString(sentBy.name) ?? identity.senderHandle;
 
   return {
     messageId,
@@ -1200,6 +1214,29 @@ export function createPhotonV2Adapter(
     return undefined;
   }
 
+  /**
+   * Create or fetch the direct Space between an agent line and a peer. The
+   * deterministic Idempotency-Key lets a retry join an accepted asynchronous
+   * creation (202, no body) and get the Space once Photon has made it.
+   */
+  async function createOrGetDirectSpace(
+    platform: PhotonPlatform,
+    agentUserId: string,
+    peerUserId: string,
+  ): Promise<{ id: string; platform: string }> {
+    const space = await client!.projects.createOrGetSpace({
+      path: { id: config.projectId },
+      headers: { idempotencyKey: `nanoclaw-space:${platform}:${agentUserId}:${peerUserId}` },
+      body: { platform, participantIds: [agentUserId, peerUserId] },
+    });
+    if (!space?.id) {
+      throw new Error(
+        `Photon accepted ${platform} Space creation asynchronously; the delivery will retry once it exists.`,
+      );
+    }
+    return space;
+  }
+
   async function resolveColdConversation(platformId: string): Promise<PhotonConversationRecord> {
     if (!client) throw new Error('Photon client not initialized');
     const parsed = parsePhotonTarget(platformId);
@@ -1224,11 +1261,7 @@ export function createPhotonV2Adapter(
           path: { id: config.projectId },
           body: { handle: parsed.handle, platform: 'imessage' },
         });
-        const space = await client.projects.createOrGetSpace({
-          path: { id: config.projectId },
-          headers: { 'idempotency-key': `nanoclaw-space:imessage:${agentUser.id}:${peerUser.id}` },
-          body: { platform: 'imessage', participantIds: [agentUser.id, peerUser.id] },
-        });
+        const space = await createOrGetDirectSpace('imessage', agentUser.id, peerUser.id);
         const record: PhotonConversationRecord = {
           spaceId: space.id,
           agentUserId: agentUser.id,
@@ -1246,11 +1279,7 @@ export function createPhotonV2Adapter(
         path: { id: config.projectId },
         body: { handle: peerHandle, platform },
       });
-      const space = await client.projects.createOrGetSpace({
-        path: { id: config.projectId },
-        headers: { 'idempotency-key': `nanoclaw-space:${platform}:${agentUser.id}:${peerUser.id}` },
-        body: { platform, participantIds: [agentUser.id, peerUser.id] },
-      });
+      const space = await createOrGetDirectSpace(platform, agentUser.id, peerUser.id);
       const record: PhotonConversationRecord = {
         spaceId: space.id,
         agentUserId: agentUser.id,
@@ -1373,7 +1402,7 @@ export function createPhotonV2Adapter(
         const sent = await callPhotonWrite(() =>
           client!.projects.sendMessage({
             path: { id: config.projectId },
-            headers: { 'idempotency-key': `nanoclaw-send:${keyRoot}:${i}` },
+            headers: { idempotencyKey: `nanoclaw-send:${keyRoot}:${i}` },
             body: {
               spaceId: conversation.spaceId,
               senderId: conversation.agentUserId,
@@ -1406,13 +1435,13 @@ export function createPhotonV2Adapter(
         const uploadBody = new File([new Uint8Array(file.data)], safeName, { type: contentType });
         const uploaded = await client!.projects.uploadAttachment({
           path: { id: config.projectId },
-          headers: { 'idempotency-key': `nanoclaw-upload:${keyRoot}:${i}` },
+          headers: { idempotencyKey: `nanoclaw-upload:${keyRoot}:${i}` },
           body: uploadBody,
         });
         const sent = await callPhotonWrite(() =>
           client!.projects.sendMessage({
             path: { id: config.projectId },
-            headers: { 'idempotency-key': `nanoclaw-file:${keyRoot}:${i}` },
+            headers: { idempotencyKey: `nanoclaw-file:${keyRoot}:${i}` },
             body: {
               spaceId: conversation.spaceId,
               senderId: conversation.agentUserId,
@@ -1497,16 +1526,24 @@ export function createPhotonV2Adapter(
       rememberConversation(parsed.platformId, inboundRecord(parsed));
 
       // Best-effort read receipt where supported (iMessage / WhatsApp / Telegram); not awaited.
+      // A `message.read` send naming the message replaces the removed per-message read
+      // endpoint; the Space-level markSpaceRead answers OPERATION_UNAVAILABLE on iMessage.
       if (client) {
         void client.projects
-          .markMessageRead({
-            path: { id: config.projectId, messageId: parsed.messageId },
-            headers: { 'idempotency-key': `nanoclaw-read:${parsed.messageId}` },
+          .sendMessage({
+            path: { id: config.projectId },
+            headers: { idempotencyKey: `nanoclaw-read:${parsed.messageId}` },
+            body: {
+              spaceId: parsed.spaceId,
+              senderId: parsed.agentUserId,
+              parentMessageId: parsed.messageId,
+              content: { type: 'message.read' },
+            },
           })
           .catch((err) => {
             const code = extractProblemCode(err);
             if (!code || !NON_FATAL_SIGNAL_CODES.has(code)) {
-              log.debug('Photon: markMessageRead failed', {
+              log.debug('Photon: read receipt failed', {
                 messageId: parsed.messageId,
                 err: describePhotonError(err),
               });
@@ -1764,7 +1801,7 @@ export function createPhotonV2Adapter(
       } catch (err) {
         throw new Error(
           'Photon: @photon-ai/api and socket.io-client are not installed. ' +
-            'Run /add-photon (or `pnpm add @photon-ai/api@0.9.0 socket.io-client@4.8.4`) to enable the channel.',
+            'Run /add-photon (or `pnpm add @photon-ai/api@0.12.0 socket.io-client@4.8.4`) to enable the channel.',
           { cause: err },
         );
       }
@@ -1889,7 +1926,7 @@ export function createPhotonV2Adapter(
               client!.projects.sendMessage({
                 path: { id: config.projectId },
                 headers: {
-                  'idempotency-key': `nanoclaw-react:${message.deliveryId ?? randomUUID()}`,
+                  idempotencyKey: `nanoclaw-react:${message.deliveryId ?? randomUUID()}`,
                 },
                 body: {
                   spaceId: conversation.spaceId,
@@ -1929,9 +1966,13 @@ export function createPhotonV2Adapter(
       if (!client || shuttingDown) return;
       try {
         await withConversation(platformId, async (conversation) => {
-          await client!.projects.setSpaceTyping({
-            path: { id: config.projectId, spaceId: conversation.spaceId },
-            body: { senderId: conversation.agentUserId, typing: true },
+          await client!.projects.sendMessage({
+            path: { id: config.projectId },
+            body: {
+              spaceId: conversation.spaceId,
+              senderId: conversation.agentUserId,
+              content: { type: 'typing', active: true },
+            },
           });
         });
       } catch (err) {

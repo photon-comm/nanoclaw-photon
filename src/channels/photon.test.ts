@@ -162,8 +162,6 @@ function buildFakeRuntime() {
         sizeBytes: 5,
       }),
       downloadAttachment: vi.fn().mockResolvedValue(new Blob([Buffer.from('hello')], { type: 'image/png' })),
-      setSpaceTyping: vi.fn().mockResolvedValue({}),
-      markMessageRead: vi.fn().mockResolvedValue({}),
       createOrGetUser: vi.fn().mockImplementation(async ({ body }) => ({
         id: `pho_usr_${body.platform}_${body.handle.replace(/[^A-Za-z0-9]/g, '')}`,
         platform: body.platform,
@@ -495,6 +493,47 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
         },
       }),
     ).toBeNull();
+
+    // Since the 2026-12 contract a human's typing indicator arrives as `typing` content
+    expect(
+      parsePhotonInboundEvent({
+        type: 'message.received',
+        data: {
+          object: {
+            id: 'pho_msg_typing_new',
+            platform: 'imessage',
+            sentBy: { id: 'pho_usr_h1', handle: '+14155550100', kind: 'human' },
+            receivedBy: { id: 'pho_usr_agent', kind: 'agent' },
+            space: { id: 'pho_spc_1', kind: 'direct' },
+            content: { type: 'typing', active: true },
+          },
+        },
+      }),
+    ).toBeNull();
+
+    // Stickers download like attachments; app cards fall back to their text
+    const stickerAndApp = parsePhotonInboundEvent({
+      type: 'message.received',
+      data: {
+        object: {
+          id: 'pho_msg_sticker',
+          platform: 'imessage',
+          sentBy: { id: 'pho_usr_h1', handle: '+14155550100', kind: 'human', metadata: { displayName: 'Claudia W' } },
+          receivedBy: { id: 'pho_usr_agent', kind: 'agent' },
+          space: { id: 'pho_spc_1', kind: 'direct' },
+          content: {
+            type: 'group',
+            parts: [
+              { type: 'sticker', attachmentId: 'pho_att_sticker' },
+              { type: 'app', layout: {}, fallbackText: 'Shared a link', url: 'https://example.com' },
+            ],
+          },
+        },
+      },
+    });
+    expect(stickerAndApp?.attachments).toEqual([{ attachmentId: 'pho_att_sticker', kind: 'attachment' }]);
+    expect(stickerAndApp?.text).toBe('Shared a link');
+    expect(stickerAndApp?.senderName).toBe('Claudia W');
   });
 
   it('sanitizes unsafe attachment names, maps reaction aliases, and chunks text cleanly', () => {
@@ -596,9 +635,16 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
         data: Buffer.from('hello').toString('base64'),
       },
     ]);
-    expect(client.projects.markMessageRead).toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test', messageId: 'pho_msg_in_42' },
-      headers: { 'idempotency-key': 'nanoclaw-read:pho_msg_in_42' },
+    // The read receipt is a message.read send that names the inbound message
+    expect(client.projects.sendMessage).toHaveBeenCalledWith({
+      path: { id: 'pho_prj_test' },
+      headers: { idempotencyKey: 'nanoclaw-read:pho_msg_in_42' },
+      body: {
+        spaceId: 'pho_spc_dm_claudia',
+        senderId: 'pho_usr_agent_line',
+        parentMessageId: 'pho_msg_in_42',
+        content: { type: 'message.read' },
+      },
     });
 
     // Reconnect should subscribe from checkpoint 42, NEVER 0, and skip redelivered message id
@@ -638,7 +684,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     expect(client.projects.uploadAttachment).toHaveBeenCalledTimes(1);
     expect(client.projects.sendMessage).toHaveBeenCalledWith({
       path: { id: 'pho_prj_test' },
-      headers: { 'idempotency-key': 'nanoclaw-send:outbox-row-99:0' },
+      headers: { idempotencyKey: 'nanoclaw-send:outbox-row-99:0' },
       body: {
         spaceId: 'pho_spc_dm_claudia',
         senderId: 'pho_usr_agent_line',
@@ -777,13 +823,9 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
         expect.objectContaining({ body: expect.objectContaining({ spaceId, senderId }) }),
       );
     }
-    // Only the email conversation threads on the email message id.
-    expect(vi.mocked(client.projects.sendMessage).mock.calls.map((c) => c[0].body.parentMessageId)).toEqual([
-      undefined,
-      undefined,
-      'pho_msg_mail',
-      undefined,
-    ]);
+    // Only the email conversation threads on the email message id (read receipts aside).
+    const replies = vi.mocked(client.projects.sendMessage).mock.calls.filter((c) => c[0].body.content.type === 'text');
+    expect(replies.map((c) => c[0].body.parentMessageId)).toEqual([undefined, undefined, 'pho_msg_mail', undefined]);
 
     const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     expect(persisted.conversations['photon:imessage:+14155550100'].spaceId).toBe('pho_spc_im');
@@ -885,7 +927,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     );
     await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(stateFile, 'utf8')).cursor).toBe(1));
 
-    expect(client.projects.markMessageRead).not.toHaveBeenCalled();
+    expect(client.projects.sendMessage).not.toHaveBeenCalled();
     expect(client.projects.getAttachment).not.toHaveBeenCalled();
     expect(client.projects.downloadAttachment).not.toHaveBeenCalled();
     const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
@@ -905,7 +947,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
   it('caps attachments per message and does not wait for the read receipt of an authorized sender', async () => {
     await initWiredDb(['+14155550100']);
     const { adapter, socket, client, inbound } = await startAdapter();
-    vi.mocked(client.projects.markMessageRead).mockReturnValue(new Promise(() => undefined));
+    vi.mocked(client.projects.sendMessage).mockReturnValue(new Promise(() => undefined));
 
     socket.fire(
       'delivery',
@@ -924,7 +966,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     );
     await vi.waitFor(() => expect(inbound).toHaveLength(1));
 
-    expect(client.projects.markMessageRead).toHaveBeenCalledTimes(1);
+    expect(client.projects.sendMessage).toHaveBeenCalledTimes(1);
     expect(client.projects.getAttachment).toHaveBeenCalledTimes(8);
     expect(inbound[0]!.content.attachments).toHaveLength(8);
     expect(inbound[0]!.content.text).toBe('[2 more attachment(s) skipped — limit is 8 per message]');
@@ -1004,7 +1046,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
       { seq: 1 },
     );
 
-    await vi.waitFor(() => expect(client.projects.markMessageRead).toHaveBeenCalled());
+    await vi.waitFor(() => expect(client.projects.sendMessage).toHaveBeenCalled());
 
     await adapter.deliver('photon:email:bob@example.com', null, {
       kind: 'chat',
@@ -1014,7 +1056,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
 
     expect(client.projects.sendMessage).toHaveBeenLastCalledWith({
       path: { id: 'pho_prj_test' },
-      headers: { 'idempotency-key': 'nanoclaw-send:email-reply-1:0' },
+      headers: { idempotencyKey: 'nanoclaw-send:email-reply-1:0' },
       body: {
         spaceId: 'pho_spc_email_bob',
         senderId: 'pho_usr_agent_email',
@@ -1053,7 +1095,18 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
       }),
     ).resolves.toBeUndefined();
 
-    vi.mocked(client.projects.setSpaceTyping).mockRejectedValueOnce(
+    // Typing is sent as message content in the conversation's Space
+    await adapter.setTyping?.('photon:imessage:+14155550100', null);
+    expect(client.projects.sendMessage).toHaveBeenLastCalledWith({
+      path: { id: 'pho_prj_test' },
+      body: {
+        spaceId: 'pho_spc_imessage_cold',
+        senderId: 'pho_usr_imessage_16285550199',
+        content: { type: 'typing', active: true },
+      },
+    });
+
+    vi.mocked(client.projects.sendMessage).mockRejectedValueOnce(
       new FakeApiError(422, 'OPERATION_UNAVAILABLE', 'No typing on SMS'),
     );
     await expect(adapter.setTyping?.('photon:imessage:+14155550100', null)).resolves.toBeUndefined();
@@ -1463,7 +1516,5 @@ describe('installed @photon-ai/api + socket.io-client contract', () => {
     expect(typeof instance.projects.sendMessage).toBe('function');
     expect(typeof instance.projects.uploadAttachment).toBe('function');
     expect(typeof instance.projects.downloadAttachment).toBe('function');
-    expect(typeof instance.projects.markMessageRead).toBe('function');
-    expect(typeof instance.projects.setSpaceTyping).toBe('function');
   });
 });
