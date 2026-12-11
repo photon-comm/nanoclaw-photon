@@ -46,6 +46,7 @@ const POST_DELIVERY_PAUSE_MS = 10000;
 
 interface TypingAdapter {
   setTyping?(channelType: string, platformId: string, threadId: string | null, instance?: string): Promise<void>;
+  stopTyping?(channelType: string, platformId: string, threadId: string | null, instance?: string): Promise<void>;
 }
 
 interface TypingTarget {
@@ -87,6 +88,19 @@ async function triggerTyping(
   }
 }
 
+async function clearTyping(
+  channelType: string,
+  platformId: string,
+  threadId: string | null,
+  instance?: string,
+): Promise<void> {
+  try {
+    await adapter?.stopTyping?.(channelType, platformId, threadId, instance);
+  } catch {
+    // Clearing typing is best-effort — never fail shutdown or idle cleanup.
+  }
+}
+
 function isHeartbeatFresh(agentGroupId: string, sessionId: string): boolean {
   const hbPath = heartbeatPath(agentGroupId, sessionId);
   try {
@@ -104,7 +118,7 @@ export function startTypingRefresh(
   platformId: string,
   threadId: string | null,
   instance?: string,
-): void {
+): Promise<void> {
   const existing = typingRefreshers.get(sessionId);
   if (existing) {
     // Already refreshing. Fire an immediate tick for the new inbound
@@ -112,7 +126,6 @@ export function startTypingRefresh(
     // the container-wake latency budget. Also clear any lingering
     // post-delivery pause: a new inbound means the user expects
     // typing to show immediately.
-    triggerTyping(channelType, platformId, threadId, instance).catch(() => {});
     existing.startedAt = Date.now();
     existing.pausedUntil = 0;
     // Keep the stored entry self-consistent: a re-trigger can arrive from
@@ -125,11 +138,11 @@ export function startTypingRefresh(
     existing.platformId = platformId;
     existing.threadId = threadId;
     existing.instance = instance;
-    return;
+    return triggerTyping(channelType, platformId, threadId, instance);
   }
 
   // Immediate tick + periodic refresh.
-  triggerTyping(channelType, platformId, threadId, instance).catch(() => {});
+  const immediate = triggerTyping(channelType, platformId, threadId, instance);
   const startedAt = Date.now();
   const interval = setInterval(() => {
     const entry = typingRefreshers.get(sessionId);
@@ -140,15 +153,16 @@ export function startTypingRefresh(
     // expires.
     if (entry.pausedUntil > Date.now()) return;
 
-    const withinGrace = Date.now() - entry.startedAt < TYPING_GRACE_MS;
+    const withinGrace = entry.startedAt > 0 && Date.now() - entry.startedAt < TYPING_GRACE_MS;
     if (withinGrace || isHeartbeatFresh(entry.agentGroupId, sessionId)) {
-      triggerTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance).catch(() => {});
+      void triggerTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance);
       return;
     }
 
     // Out of grace AND heartbeat stale — agent is idle, stop refreshing.
     clearInterval(entry.interval);
     typingRefreshers.delete(sessionId);
+    void clearTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance);
   }, TYPING_REFRESH_MS);
   // unref so a stale refresher can't hold the event loop alive.
   interval.unref();
@@ -162,17 +176,21 @@ export function startTypingRefresh(
     startedAt,
     pausedUntil: 0,
   });
+  return immediate;
 }
 
 /**
- * Pause the typing refresh for POST_DELIVERY_PAUSE_MS. Called after
- * a user-facing message is delivered so the client-side indicator
- * has a chance to visually clear before the agent's next SDK event
- * pushes it back on. No-op if no refresh is active for this session.
+ * Pause the typing refresh for POST_DELIVERY_PAUSE_MS. Called before and after
+ * a user-facing message is delivered so the client-side indicator has a chance
+ * to visually clear before the agent's next SDK event pushes it back on.
+ * Also ends the cold-start grace window so a fast reply does not trigger a
+ * phantom typing tick once the pause expires while the agent is already idle.
+ * No-op if no refresh is active for this session.
  */
 export function pauseTypingRefreshAfterDelivery(sessionId: string): void {
   const entry = typingRefreshers.get(sessionId);
   if (!entry) return;
+  entry.startedAt = 0;
   entry.pausedUntil = Date.now() + POST_DELIVERY_PAUSE_MS;
 }
 
@@ -181,4 +199,5 @@ export function stopTypingRefresh(sessionId: string): void {
   if (!entry) return;
   clearInterval(entry.interval);
   typingRefreshers.delete(sessionId);
+  void clearTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance);
 }

@@ -149,6 +149,7 @@ function buildFakeRuntime() {
         platform: 'imessage',
         status: 'dispatched',
       })),
+      markSpaceRead: vi.fn().mockResolvedValue(undefined),
       uploadAttachment: vi.fn().mockResolvedValue({
         id: 'pho_att_uploaded_1',
         contentType: 'image/png',
@@ -635,17 +636,17 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
         data: Buffer.from('hello').toString('base64'),
       },
     ]);
-    // The read receipt is a message.read send that names the inbound message
-    expect(client.projects.sendMessage).toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test' },
+    // iMessage direct chats mark the Space read via POST /spaces/{id}/read
+    expect(client.projects.markSpaceRead).toHaveBeenCalledWith({
+      path: { id: 'pho_prj_test', spaceId: 'pho_spc_dm_claudia' },
+      query: { actorId: 'pho_usr_agent_line' },
       headers: { idempotencyKey: 'nanoclaw-read:pho_msg_in_42' },
-      body: {
-        spaceId: 'pho_spc_dm_claudia',
-        senderId: 'pho_usr_agent_line',
-        parentMessageId: 'pho_msg_in_42',
-        content: { type: 'message.read' },
-      },
     });
+    expect(client.projects.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: expect.objectContaining({ content: { type: 'message.read' } }),
+      }),
+    );
 
     // Reconnect should subscribe from checkpoint 42, NEVER 0, and skip redelivered message id
     socket.fire('disconnect', 'transport close');
@@ -928,6 +929,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(stateFile, 'utf8')).cursor).toBe(1));
 
     expect(client.projects.sendMessage).not.toHaveBeenCalled();
+    expect(client.projects.markSpaceRead).not.toHaveBeenCalled();
     expect(client.projects.getAttachment).not.toHaveBeenCalled();
     expect(client.projects.downloadAttachment).not.toHaveBeenCalled();
     const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
@@ -947,7 +949,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
   it('caps attachments per message and does not wait for the read receipt of an authorized sender', async () => {
     await initWiredDb(['+14155550100']);
     const { adapter, socket, client, inbound } = await startAdapter();
-    vi.mocked(client.projects.sendMessage).mockReturnValue(new Promise(() => undefined));
+    vi.mocked(client.projects.markSpaceRead).mockReturnValue(new Promise(() => undefined));
 
     socket.fire(
       'delivery',
@@ -966,7 +968,8 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     );
     await vi.waitFor(() => expect(inbound).toHaveLength(1));
 
-    expect(client.projects.sendMessage).toHaveBeenCalledTimes(1);
+    expect(client.projects.markSpaceRead).toHaveBeenCalledTimes(1);
+    expect(client.projects.sendMessage).not.toHaveBeenCalled();
     expect(client.projects.getAttachment).toHaveBeenCalledTimes(8);
     expect(inbound[0]!.content.attachments).toHaveLength(8);
     expect(inbound[0]!.content.text).toBe('[2 more attachment(s) skipped — limit is 8 per message]');
@@ -1488,6 +1491,180 @@ describe('Photon 2.0 adapter inside the host', () => {
     expect(client.projects.sendMessage).not.toHaveBeenCalled();
     expect(await getDb().get('SELECT COUNT(*) AS c FROM pending_channel_approvals')).toEqual({ c: 0 });
   });
+
+  it('uses markSpaceRead on iMessage DMs, skips it on iMessage groups, and keeps message.read on other platforms', async () => {
+    await initWiredDb(['+14155550100']);
+    const { socket, client } = await startHostAdapter();
+
+    // Wire an iMessage group so it counts as authorized
+    const now = new Date().toISOString();
+    await createMessagingGroup({
+      id: 'mg-imsg-group',
+      channel_type: 'photon',
+      platform_id: 'group:pho_spc_imsg_grp',
+      name: 'iMessage Group',
+      is_group: 1,
+      unknown_sender_policy: 'public',
+      created_at: now,
+    });
+    const ag = (await getDb().get('SELECT id FROM agent_groups LIMIT 1')) as { id: string };
+    await getDb().run(
+      'INSERT INTO messaging_group_agents (messaging_group_id, agent_group_id, engage_mode, engage_pattern, session_mode, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'mg-imsg-group',
+      ag.id,
+      'pattern',
+      '.',
+      'shared',
+      0,
+      now,
+    );
+
+    // iMessage group: neither markSpaceRead nor message.read is sent
+    socket.fire(
+      'delivery',
+      {
+        type: 'message.received',
+        data: {
+          object: {
+            id: 'pho_msg_grp_1',
+            platform: 'imessage',
+            sentBy: { id: 'pho_usr_h1', handle: '+14155550100', kind: 'human' },
+            receivedBy: { id: 'pho_usr_agent_im', kind: 'agent' },
+            space: { id: 'pho_spc_imsg_grp', kind: 'group' },
+            content: { type: 'text', text: 'hi group' },
+          },
+        },
+      },
+      { seq: 1 },
+    );
+
+    // WhatsApp Business DM: still sends message.read with parentMessageId
+    socket.fire(
+      'delivery',
+      directMessage({
+        id: 'pho_msg_wa_1',
+        platform: 'whatsapp_business',
+        from: '+14155550100',
+        spaceId: 'pho_spc_wa_dm',
+        agentUserId: 'pho_usr_agent_wa',
+      }),
+      { seq: 2 },
+    );
+
+    await vi.waitFor(() =>
+      expect(client.projects.sendMessage).toHaveBeenCalledWith({
+        path: { id: 'pho_prj_test' },
+        headers: { idempotencyKey: 'nanoclaw-read:pho_msg_wa_1' },
+        body: {
+          spaceId: 'pho_spc_wa_dm',
+          senderId: 'pho_usr_agent_wa',
+          parentMessageId: 'pho_msg_wa_1',
+          content: { type: 'message.read' },
+        },
+      }),
+    );
+    expect(client.projects.markSpaceRead).not.toHaveBeenCalled();
+  });
+
+  it('serializes typing ahead of concurrent replies and sends typing active=false only when stopped without a reply', async () => {
+    await initWiredDb(['+14155550100']);
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const { bundle, socket, client } = buildFakeRuntime();
+
+    const order: string[] = [];
+    let releaseTyping!: () => void;
+    let releaseReply!: () => void;
+
+    vi.mocked(client.projects.sendMessage).mockImplementation(async ({ body }) => {
+      const type = String(body.content.type ?? '');
+      if (type === 'typing') {
+        const active = body.content.active === true;
+        order.push(active ? 'typing:true:start' : 'typing:false');
+        if (active && order.filter((e) => e === 'typing:true:start').length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseTyping = resolve;
+          });
+          order.push('typing:true:done');
+        }
+      } else if (type === 'text') {
+        order.push('text:start');
+        await new Promise<void>((resolve) => {
+          releaseReply = resolve;
+        });
+        order.push('text:done');
+      }
+      return { id: 'pho_msg_out_1', platform: 'imessage', status: 'dispatched' };
+    });
+
+    const adapter = createPhotonV2Adapter(defaultTestConfig(path.join(dir, 'state.json')), async () => bundle);
+    await adapter.setup({
+      onInbound: vi.fn().mockResolvedValue(undefined),
+      onInboundEvent: vi.fn(),
+      onMetadata: vi.fn(),
+      onAction: vi.fn().mockResolvedValue('accepted'),
+    });
+    socket.subscribeCalls[0]!.ack(null, { ok: true, apiVersion: PHOTON_API_VERSION, startSeq: 0 });
+
+    // Seed the conversation via inbound DM
+    socket.fire(
+      'delivery',
+      directMessage({
+        id: 'pho_msg_in_1',
+        platform: 'imessage',
+        from: '+14155550100',
+        spaceId: 'pho_spc_dm_1',
+        agentUserId: 'pho_usr_agent_im',
+      }),
+      { seq: 1 },
+    );
+    await vi.waitFor(() => expect(client.projects.markSpaceRead).toHaveBeenCalledTimes(1));
+
+    const platformId = 'photon:imessage:+14155550100';
+
+    // 1. Typing starts, then a fast reply arrives while typing is still in flight.
+    const typingPromise = adapter.setTyping!(platformId, null);
+    await vi.waitFor(() => expect(order).toEqual(['typing:true:start']));
+
+    const deliverPromise = adapter.deliver(platformId, null, {
+      kind: 'chat',
+      deliveryId: 'd-1',
+      content: { text: 'Quick error reply' },
+    });
+    await Promise.resolve();
+    // Reply must wait for the in-flight typing request before hitting Photon.
+    expect(order).toEqual(['typing:true:start']);
+
+    releaseTyping();
+    await typingPromise;
+    await vi.waitFor(() => expect(order).toEqual(['typing:true:start', 'typing:true:done', 'text:start']));
+
+    // An overlapping typing refresh during an active delivery is dropped.
+    await adapter.setTyping!(platformId, null);
+    expect(order).toEqual(['typing:true:start', 'typing:true:done', 'text:start']);
+
+    releaseReply();
+    await deliverPromise;
+    expect(order).toEqual(['typing:true:start', 'typing:true:done', 'text:start', 'text:done']);
+
+    // 2. Stopping typing AFTER a reply already landed is a no-op (no typing:false).
+    await adapter.stopTyping!(platformId, null);
+    expect(order).toEqual(['typing:true:start', 'typing:true:done', 'text:start', 'text:done']);
+
+    // 3. Starting typing and stopping WITHOUT a reply sends typing active=false.
+    await adapter.setTyping!(platformId, null);
+    await adapter.stopTyping!(platformId, null);
+    expect(order).toEqual([
+      'typing:true:start',
+      'typing:true:done',
+      'text:start',
+      'text:done',
+      'typing:true:start',
+      'typing:false',
+    ]);
+
+    await adapter.teardown();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1514,6 +1691,7 @@ describe('installed @photon-ai/api + socket.io-client contract', () => {
       headers: { Authorization: 'Bearer pho_sk_smoke', 'Photon-Version': PHOTON_API_VERSION },
     });
     expect(typeof instance.projects.sendMessage).toBe('function');
+    expect(typeof instance.projects.markSpaceRead).toBe('function');
     expect(typeof instance.projects.uploadAttachment).toBe('function');
     expect(typeof instance.projects.downloadAttachment).toBe('function');
   });

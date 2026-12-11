@@ -14,18 +14,22 @@ vi.mock('../../config.js', async () => {
   return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-typing' };
 });
 
-import { setTypingAdapter, startTypingRefresh, stopTypingRefresh } from './index.js';
+import { pauseTypingRefreshAfterDelivery, setTypingAdapter, startTypingRefresh, stopTypingRefresh } from './index.js';
 
 type Call = { channelType: string; platformId: string; threadId: string | null; instance?: string };
 
 function captureAdapter() {
   const calls: Call[] = [];
+  const stops: Call[] = [];
   setTypingAdapter({
     async setTyping(channelType, platformId, threadId, instance) {
       calls.push({ channelType, platformId, threadId, instance });
     },
+    async stopTyping(channelType, platformId, threadId, instance) {
+      stops.push({ channelType, platformId, threadId, instance });
+    },
   });
-  return calls;
+  return { calls, stops };
 }
 
 beforeEach(() => {
@@ -39,8 +43,8 @@ afterEach(() => {
 
 describe('startTypingRefresh — instance forwarding', () => {
   it('immediate tick passes the instance to the adapter', async () => {
-    const calls = captureAdapter();
-    startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null, 'slack-tester');
+    const { calls } = captureAdapter();
+    void startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null, 'slack-tester');
     await vi.advanceTimersByTimeAsync(0);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual({
@@ -52,8 +56,8 @@ describe('startTypingRefresh — instance forwarding', () => {
   });
 
   it('interval ticks inside the grace window pass the stored entry instance', async () => {
-    const calls = captureAdapter();
-    startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', 'T1', 'slack-tester');
+    const { calls } = captureAdapter();
+    void startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', 'T1', 'slack-tester');
     await vi.advanceTimersByTimeAsync(0);
     calls.length = 0;
 
@@ -68,13 +72,13 @@ describe('startTypingRefresh — instance forwarding', () => {
   });
 
   it('re-trigger on an active session passes (and stores) the new instance', async () => {
-    const calls = captureAdapter();
-    startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null, 'slack-tester');
+    const { calls } = captureAdapter();
+    void startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null, 'slack-tester');
     await vi.advanceTimersByTimeAsync(0);
     calls.length = 0;
 
     // Second call for the same session: immediate tick with the new value.
-    startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null, 'slack-worker');
+    void startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null, 'slack-worker');
     await vi.advanceTimersByTimeAsync(0);
     expect(calls).toHaveLength(1);
     expect(calls[0].instance).toBe('slack-worker');
@@ -87,8 +91,8 @@ describe('startTypingRefresh — instance forwarding', () => {
   });
 
   it('re-trigger with a changed address updates the whole entry — interval ticks stay self-consistent', async () => {
-    const calls = captureAdapter();
-    startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', 'T1', 'slack-tester');
+    const { calls } = captureAdapter();
+    void startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', 'T1', 'slack-tester');
     await vi.advanceTimersByTimeAsync(0);
     calls.length = 0;
 
@@ -96,7 +100,7 @@ describe('startTypingRefresh — instance forwarding', () => {
     // (agent-shared sessions span messaging groups). The stored entry must
     // not tear: keeping the old address with the new instance would hand a
     // telegram platformId to the slack-tester adapter on the next tick.
-    startTypingRefresh('sess-1', 'ag-1', 'telegram', 'tg:99', null, 'telegram');
+    void startTypingRefresh('sess-1', 'ag-1', 'telegram', 'tg:99', null, 'telegram');
     await vi.advanceTimersByTimeAsync(0);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual({
@@ -119,5 +123,74 @@ describe('startTypingRefresh — instance forwarding', () => {
         instance: 'telegram',
       });
     }
+  });
+});
+
+describe('typing lifecycle — delivery pause, grace window, and stopTyping', () => {
+  it('ends the cold-start grace window on delivery so a fast reply does not re-trigger typing at t=12s', async () => {
+    const { calls, stops } = captureAdapter();
+    await startTypingRefresh('sess-1', 'ag-1', 'photon', 'photon:imessage:+14155550100', null, 'photon');
+    expect(calls).toHaveLength(1);
+    calls.length = 0;
+
+    // Fast reply at t=1s (e.g. instant quota error): pause for 10s (until t=11s).
+    await vi.advanceTimersByTimeAsync(1_000);
+    pauseTypingRefreshAfterDelivery('sess-1');
+
+    // Advance past t=11s (still inside the original 15s grace window at t=12s)
+    // and well beyond it. With no fresh heartbeat, typing must NEVER re-fire.
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(calls).toHaveLength(0);
+    expect(stops).toHaveLength(1);
+    expect(stops[0]).toEqual({
+      channelType: 'photon',
+      platformId: 'photon:imessage:+14155550100',
+      threadId: null,
+      instance: 'photon',
+    });
+  });
+
+  it('calls stopTyping when stopped explicitly or when idle past the grace window', async () => {
+    const { stops } = captureAdapter();
+    await startTypingRefresh('sess-1', 'ag-1', 'photon', 'photon:imessage:+14155550100', null, 'photon');
+    stopTypingRefresh('sess-1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stops).toHaveLength(1);
+
+    // Second run expires naturally after the 15s grace window with no heartbeat.
+    stops.length = 0;
+    await startTypingRefresh('sess-1', 'ag-1', 'photon', 'photon:imessage:+14155550100', null, 'photon');
+    await vi.advanceTimersByTimeAsync(16_500);
+    expect(stops).toHaveLength(1);
+  });
+
+  it('startTypingRefresh resolves only after the initial setTyping call settles', async () => {
+    let resolveTyping!: () => void;
+    const order: string[] = [];
+    setTypingAdapter({
+      setTyping() {
+        order.push('typing:start');
+        return new Promise<void>((resolve) => {
+          resolveTyping = () => {
+            order.push('typing:done');
+            resolve();
+          };
+        });
+      },
+    });
+
+    const p = startTypingRefresh('sess-1', 'ag-1', 'photon', 'photon:imessage:+14155550100', null, 'photon');
+    let settled = false;
+    void p.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(order).toEqual(['typing:start']);
+    expect(settled).toBe(false);
+
+    resolveTyping();
+    await p;
+    expect(order).toEqual(['typing:start', 'typing:done']);
+    expect(settled).toBe(true);
   });
 });

@@ -211,6 +211,11 @@ export interface PhotonSdkClient {
         content: Record<string, unknown>;
       };
     }): Promise<PhotonSentMessage>;
+    markSpaceRead(input: {
+      path: { id: string; spaceId: string };
+      query?: { actorId?: string };
+      headers?: PhotonIdempotencyHeaders;
+    }): Promise<unknown>;
     uploadAttachment(input: {
       path: { id: string };
       headers?: PhotonIdempotencyHeaders;
@@ -1101,6 +1106,13 @@ export function createPhotonV2Adapter(
   const state = new PhotonStateStore(config.stateFile, config.projectId);
   const pendingQuestions = new Map<string, { questionId: string; options: NormalizedOption[] }>();
   const answersInFlight = new Map<string, Promise<void>>();
+  // Per-conversation typing tracking: guarantees an in-flight `typing: true`
+  // settles before any reply or `typing: false` is sent, drops overlapping
+  // typing ticks while a reply is delivering, and lets `stopTyping` send
+  // `active: false` only when typing is still lit with no reply sent.
+  const typingActive = new Set<string>();
+  const typingInFlight = new Map<string, Promise<void>>();
+  const deliveriesInFlight = new Map<string, number>();
   // Routes of unauthorized inbound conversations, kept in memory only (never
   // persisted) so a reply after the host accepts one goes back the way the
   // message came instead of through cold resolution.
@@ -1526,11 +1538,20 @@ export function createPhotonV2Adapter(
       rememberConversation(parsed.platformId, inboundRecord(parsed));
 
       // Best-effort read receipt where supported (iMessage / WhatsApp / Telegram); not awaited.
-      // A `message.read` send naming the message replaces the removed per-message read
-      // endpoint; the Space-level markSpaceRead answers OPERATION_UNAVAILABLE on iMessage.
+      // iMessage marks direct Spaces read via POST /spaces/{id}/read (groups do
+      // not support read receipts); other platforms still send `message.read`.
       if (client) {
-        void client.projects
-          .sendMessage({
+        let receipt: Promise<unknown> | undefined;
+        if (parsed.platform === 'imessage') {
+          if (!parsed.isGroup) {
+            receipt = client.projects.markSpaceRead({
+              path: { id: config.projectId, spaceId: parsed.spaceId },
+              query: { actorId: parsed.agentUserId },
+              headers: { idempotencyKey: `nanoclaw-read:${parsed.messageId}` },
+            });
+          }
+        } else {
+          receipt = client.projects.sendMessage({
             path: { id: config.projectId },
             headers: { idempotencyKey: `nanoclaw-read:${parsed.messageId}` },
             body: {
@@ -1539,8 +1560,10 @@ export function createPhotonV2Adapter(
               parentMessageId: parsed.messageId,
               content: { type: 'message.read' },
             },
-          })
-          .catch((err) => {
+          });
+        }
+        if (receipt) {
+          void receipt.catch((err) => {
             const code = extractProblemCode(err);
             if (!code || !NON_FATAL_SIGNAL_CODES.has(code)) {
               log.debug('Photon: read receipt failed', {
@@ -1549,6 +1572,7 @@ export function createPhotonV2Adapter(
               });
             }
           });
+        }
       }
 
       for (const ref of parsed.attachments.slice(0, MAX_INBOUND_ATTACHMENTS_PER_MESSAGE)) {
@@ -1860,6 +1884,9 @@ export function createPhotonV2Adapter(
         socket = null;
       }
       client = null;
+      typingActive.clear();
+      typingInFlight.clear();
+      deliveriesInFlight.clear();
       log.info('Photon 2.0 channel stopped');
     },
 
@@ -1886,8 +1913,25 @@ export function createPhotonV2Adapter(
     async deliver(platformId: string, _threadId: string | null, message: OutboundMessage): Promise<string | undefined> {
       if (!client) throw new Error('Photon 2.0 adapter is not started');
 
+      const withDeliveryGuard = async <T>(fn: () => Promise<T>): Promise<T> => {
+        deliveriesInFlight.set(platformId, (deliveriesInFlight.get(platformId) ?? 0) + 1);
+        try {
+          const inflightTyping = typingInFlight.get(platformId);
+          if (inflightTyping) await inflightTyping;
+          const result = await fn();
+          typingActive.delete(platformId);
+          return result;
+        } finally {
+          const remaining = (deliveriesInFlight.get(platformId) ?? 1) - 1;
+          if (remaining <= 0) deliveriesInFlight.delete(platformId);
+          else deliveriesInFlight.set(platformId, remaining);
+        }
+      };
+
       if (typeof message.content === 'string') {
-        return message.content ? deliverText(platformId, message.content, message.deliveryId) : undefined;
+        return message.content
+          ? withDeliveryGuard(() => deliverText(platformId, message.content as string, message.deliveryId))
+          : undefined;
       }
 
       const content = asRecord(message.content) ?? {};
@@ -1903,7 +1947,7 @@ export function createPhotonV2Adapter(
         const options = normalizeOptions(content.options as never);
         const lines = options.map((o) => `  ${optionToCommand(o.label)} — ${o.label}`).join('\n');
         const body = `${title}\n\n${question}\n\nReply with:\n${lines}`;
-        const msgId = await deliverText(platformId, body, message.deliveryId);
+        const msgId = await withDeliveryGuard(() => deliverText(platformId, body, message.deliveryId));
         pendingQuestions.set(platformId, { questionId: content.questionId, options });
         if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
           const oldest = pendingQuestions.keys().next().value;
@@ -1950,20 +1994,58 @@ export function createPhotonV2Adapter(
 
       const rawText = asNonEmptyString(content.markdown) ?? asNonEmptyString(content.text) ?? '';
       const files = message.files ?? [];
+      if (files.length === 0 && !rawText) return undefined;
 
-      let fileMsgId: string | undefined;
-      if (files.length > 0) {
-        fileMsgId = await deliverFiles(platformId, files, message.deliveryId);
-      }
-      if (rawText) {
-        const textMsgId = await deliverText(platformId, rawText, message.deliveryId);
-        return textMsgId ?? fileMsgId;
-      }
-      return fileMsgId;
+      return withDeliveryGuard(async () => {
+        let fileMsgId: string | undefined;
+        if (files.length > 0) {
+          fileMsgId = await deliverFiles(platformId, files, message.deliveryId);
+        }
+        if (rawText) {
+          const textMsgId = await deliverText(platformId, rawText, message.deliveryId);
+          return textMsgId ?? fileMsgId;
+        }
+        return fileMsgId;
+      });
     },
 
     async setTyping(platformId: string): Promise<void> {
-      if (!client || shuttingDown) return;
+      if (!client || shuttingDown || (deliveriesInFlight.get(platformId) ?? 0) > 0) return;
+      const existing = typingInFlight.get(platformId);
+      if (existing) return existing;
+      const run = (async () => {
+        try {
+          await withConversation(platformId, async (conversation) => {
+            await client!.projects.sendMessage({
+              path: { id: config.projectId },
+              body: {
+                spaceId: conversation.spaceId,
+                senderId: conversation.agentUserId,
+                content: { type: 'typing', active: true },
+              },
+            });
+          });
+          if (!shuttingDown) typingActive.add(platformId);
+        } catch (err) {
+          const code = extractProblemCode(err);
+          if (!code || !NON_FATAL_SIGNAL_CODES.has(code)) {
+            log.debug('Photon: setTyping failed', { platformId, err: describePhotonError(err) });
+          }
+        }
+      })();
+      typingInFlight.set(platformId, run);
+      try {
+        await run;
+      } finally {
+        if (typingInFlight.get(platformId) === run) typingInFlight.delete(platformId);
+      }
+    },
+
+    async stopTyping(platformId: string): Promise<void> {
+      const inflight = typingInFlight.get(platformId);
+      if (inflight) await inflight;
+      if (!client || shuttingDown || !typingActive.has(platformId)) return;
+      typingActive.delete(platformId);
       try {
         await withConversation(platformId, async (conversation) => {
           await client!.projects.sendMessage({
@@ -1971,14 +2053,14 @@ export function createPhotonV2Adapter(
             body: {
               spaceId: conversation.spaceId,
               senderId: conversation.agentUserId,
-              content: { type: 'typing', active: true },
+              content: { type: 'typing', active: false },
             },
           });
         });
       } catch (err) {
         const code = extractProblemCode(err);
         if (!code || !NON_FATAL_SIGNAL_CODES.has(code)) {
-          log.debug('Photon: setTyping failed', { platformId, err: describePhotonError(err) });
+          log.debug('Photon: stopTyping failed', { platformId, err: describePhotonError(err) });
         }
       }
     },

@@ -178,6 +178,7 @@ export interface ChannelDeliveryAdapter {
     status?: string,
     statusKind?: 'auto' | 'agent',
   ): Promise<void>;
+  stopTyping?(channelType: string, platformId: string, threadId: string | null, instance?: string): Promise<void>;
 }
 
 let deliveryAdapter: ChannelDeliveryAdapter | null = null;
@@ -365,6 +366,9 @@ async function drainSession(session: Session): Promise<void> {
 
   for (const msg of pending) {
     const firstDelivery = delivered.size === 0;
+    if (msg.kind !== 'system' && msg.kind !== 'task_log' && msg.channelType !== 'agent') {
+      pauseTypingRefreshAfterDelivery(session.id);
+    }
     const send = deliverMessage(msg, session);
     if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
       parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);

@@ -80,9 +80,12 @@ on.
   preventing duplicate sends across NanoClaw delivery retries. A cold DM's Space
   is created with `nanoclaw-space:<platform>:<agent>:<peer>`, so a retry joins a
   creation Photon accepted asynchronously instead of starting another.
-- An authorized inbound message gets a read receipt: a `message.read` send that
-  names the message as `parentMessageId` (key `nanoclaw-read:<messageId>`).
-  Typing is sent as `typing` message content and carries no key.
+- An authorized inbound message gets a read receipt: iMessage direct chats call
+  `POST /spaces/{id}/read` (`markSpaceRead`, key `nanoclaw-read:<messageId>`);
+  iMessage groups skip read receipts; other platforms send `message.read` naming
+  the message as `parentMessageId`. Typing is sent as `typing` message content
+  (`active: true` before the inbound row is handed to the container, and
+  `active: false` if the session stops without replying) and carries no key.
 
 ## Migrating from Photon 1.0 (`spectrum-ts`)
 

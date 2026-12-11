@@ -613,6 +613,7 @@ async function deliverToAgent(
   // In arrival order: a message waiting for wake context is not overtaken. The
   // finally releases the turn on every way out, so no exit holds the next message.
   const turn = takeWriteTurn(session.id);
+  let startedTyping = false;
   try {
     if (wake) {
       // Cross-session context backfill: a just-born or long-idle session is
@@ -629,6 +630,21 @@ async function deliverToAgent(
     }
 
     await turn.previous;
+    if (wake) {
+      // Fire and await the initial typing indicator BEFORE writing the
+      // triggering row to inbound.db, so a warm container polling the mailbox
+      // cannot send a fast reply (e.g. an immediate provider error) ahead of
+      // typing and leave the bubble stuck on platforms like iMessage.
+      await startTypingRefresh(
+        session.id,
+        session.agent_group_id,
+        event.channelType,
+        event.platformId,
+        effectiveThreadId,
+        mg.instance,
+      );
+      startedTyping = true;
+    }
     await writeSessionMessage(session.agent_group_id, session.id, {
       id: messageId,
       kind: event.message.kind,
@@ -639,6 +655,9 @@ async function deliverToAgent(
       content: event.message.content,
       trigger: wake,
     });
+  } catch (err) {
+    if (startedTyping) stopTypingRefresh(session.id);
+    throw err;
   } finally {
     turn.release();
   }
@@ -673,17 +692,6 @@ async function deliverToAgent(
   });
 
   if (wake) {
-    // Typing indicator + wake are only for the engaged branch; accumulated
-    // messages sit silently until a real trigger fires.
-    // Typing fires via the adapter instance that owns this chat's row.
-    startTypingRefresh(
-      session.id,
-      session.agent_group_id,
-      event.channelType,
-      event.platformId,
-      effectiveThreadId,
-      mg.instance,
-    );
     const freshSession = await getSession(session.id);
     if (freshSession) {
       const woke = await requestWake(freshSession, 'inbound-message');
@@ -691,6 +699,8 @@ async function deliverToAgent(
       // failure (host-sweep retries). Stop the typing indicator we just
       // started so it doesn't leak; the inbound row stays pending.
       if (!woke) stopTypingRefresh(freshSession.id);
+    } else {
+      stopTypingRefresh(session.id);
     }
 
     // Cross-session context: fan the triggering message into the
