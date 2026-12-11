@@ -4,7 +4,7 @@
   "compatibilityDate": "2026-10-13",
 
   "name": "nanoclaw",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "title": "NanoClaw",
   "description": "Self-hosted personal AI agent in isolated containers across iMessage, WhatsApp Business, Telegram, SMS, and Email.",
   "icon": "./icon.svg",
