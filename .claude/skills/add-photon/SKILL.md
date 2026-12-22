@@ -7,7 +7,7 @@ description: Connect NanoClaw to Photon 2.0 across iMessage, SMS, WhatsApp Busin
 
 Connects NanoClaw to a Photon 2.0 project (`pho_prj_...`) over one outbound
 Socket.IO event stream (`/v1/projects/{projectId}/events/ws`) and `@photon-ai/api`
-(`Photon-Version: 2026-07-01`). Every channel enabled on the Photon project —
+(version set in `src/channels/photon-version.ts`). Every channel enabled on the Photon project —
 `imessage`, `sms`, `whatsapp_business`, `telegram`, and `email` — flows through
 the `photon` channel adapter with no public webhook URL, tunnel, or macOS relay.
 
@@ -22,6 +22,7 @@ Copy the self-contained adapter, verification/wiring CLI, and tests into the
 checkout:
 
 ```nc:copy
+payload/src/channels/photon-version.ts -> src/channels/photon-version.ts
 payload/src/channels/photon.ts -> src/channels/photon.ts
 payload/src/channels/photon.test.ts -> src/channels/photon.test.ts
 payload/src/channels/photon-registration.test.ts -> src/channels/photon-registration.test.ts
@@ -43,7 +44,7 @@ import './photon.js';
 Install exact versions that satisfy NanoClaw's release-age policy:
 
 ```nc:dep
-@photon-ai/api@0.12.0
+@photon-ai/api@0.15.0
 socket.io-client@4.8.4
 ```
 

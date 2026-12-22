@@ -5,7 +5,7 @@
  * Subcommands:
  *   pnpm exec tsx scripts/photon-v2-setup.ts verify
  *     Validates PHOTON_PROJECT_ID and PHOTON_API_KEY against Photon 2.0
- *     (Photon-Version: 2026-07-01), prints active channels/lines and shared
+ *     (using the channel API date), prints active channels/lines and shared
  *     iMessage opt-in state, warns on legacy 1.0 PHOTON_PROJECT_SECRET, and
  *     fails when PHOTON_ALLOWED_USERS is empty.
  *
@@ -20,6 +20,7 @@ import { pathToFileURL } from 'node:url';
 
 import '../src/channels/index.js';
 import {
+  loadPhotonApi,
   normalizePhotonOrigin,
   parseAllowedUsers,
   parseConfiguredPlatforms,
@@ -49,11 +50,6 @@ export interface VerifyPhotonSummary {
   activeResources: Array<{ id: string; abilities: string[]; phoneNumber?: string; domain?: string }>;
   imessageAssignments: Array<{ handle: string; assignedPhoneNumber: string; optInState: string }>;
 }
-
-const defaultLoadApi = async (): Promise<PhotonApiModule> => {
-  const spec = '@photon-ai/api';
-  return (await import(spec)) as unknown as PhotonApiModule;
-};
 
 export function validatePhotonV2Credentials(input: { projectId?: string; apiKey?: string; legacySecret?: string }): {
   projectId: string;
@@ -87,7 +83,7 @@ export function validatePhotonV2Credentials(input: { projectId?: string; apiKey?
 export async function verifyPhotonProject(opts: VerifyPhotonOptions): Promise<VerifyPhotonSummary> {
   const { projectId, apiKey } = validatePhotonV2Credentials(opts);
   const origin = normalizePhotonOrigin(opts.origin);
-  const apiMod = await (opts.loadApi ?? defaultLoadApi)();
+  const apiMod = await (opts.loadApi ?? loadPhotonApi)();
   const photon = new apiMod.Photon({
     baseUrl: origin,
     headers: {

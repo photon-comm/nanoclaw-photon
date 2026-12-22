@@ -26,7 +26,7 @@ NanoClaw provides that same core functionality, but in a codebase small enough t
 
 ## Run it yourself
 
-This template ships NanoClaw with the **Photon 2.0** adapter preinstalled (iMessage, WhatsApp Business, Telegram, SMS and Email). To set it up, follow **[docs/photon-setup.md](docs/photon-setup.md)**: it covers `.env`, what `bash nanoclaw.sh` does on your machine, what leaves your machine, and migrating from v1. The rest of this README describes upstream NanoClaw.
+This template ships NanoClaw with the **Photon 2.0** adapter preinstalled (iMessage, WhatsApp Business, Telegram, SMS and Email). To set it up, follow **[docs/photon-setup.md](docs/photon-setup.md)**: it covers `.env`, what `bash nanoclaw.sh` does on your machine, what leaves your machine, and migrating from v1. To change Photon's API date (`2026-07-01`), edit `PHOTON_API_VERSION` in `src/channels/photon-version.ts`, check that the installed SDK exports that date and restart NanoClaw. Setup, HTTP, stream subscriptions and incoming event checks all use that pin. The rest of this README describes upstream NanoClaw.
 
 ## Philosophy
 
