@@ -51,12 +51,14 @@ import type {
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { hasDeclaredChannelDefaults, registerChannelAdapter } from './channel-registry.js';
+import { PHOTON_API_VERSION } from './photon-version.js';
+
+export { PHOTON_API_VERSION };
 
 // ---------------------------------------------------------------------------
 // Constants & supported Photon 2.0 platforms
 // ---------------------------------------------------------------------------
 
-export const PHOTON_API_VERSION = '2026-07-01';
 export const DEFAULT_PHOTON_API_ORIGIN = 'https://api.photon.codes';
 export const PHOTON_SUPPORTED_PLATFORMS = ['imessage', 'sms', 'whatsapp_business', 'telegram', 'email'] as const;
 
@@ -202,7 +204,7 @@ export interface PhotonSdkClient {
   projects: {
     get(input: { path: { projectId: string } }): Promise<{ projectId: string; name: string }>;
     sendMessage(input: {
-      path: { id: string };
+      path: { projectId: string };
       headers?: PhotonIdempotencyHeaders;
       body: {
         spaceId: string;
@@ -212,30 +214,30 @@ export interface PhotonSdkClient {
       };
     }): Promise<PhotonSentMessage>;
     markSpaceRead(input: {
-      path: { id: string; spaceId: string };
+      path: { projectId: string; spaceId: string };
       query?: { actorId?: string };
       headers?: PhotonIdempotencyHeaders;
     }): Promise<unknown>;
     uploadAttachment(input: {
-      path: { id: string };
+      path: { projectId: string };
       headers?: PhotonIdempotencyHeaders;
       body: Blob | File;
     }): Promise<PhotonAttachmentMeta>;
-    getAttachment(input: { path: { id: string; attachmentId: string } }): Promise<PhotonAttachmentMeta>;
-    downloadAttachment(input: { path: { id: string; attachmentId: string } }): Promise<Blob>;
+    getAttachment(input: { path: { projectId: string; attachmentId: string } }): Promise<PhotonAttachmentMeta>;
+    downloadAttachment(input: { path: { projectId: string; attachmentId: string } }): Promise<Blob>;
     createOrGetUser(input: {
-      path: { id: string };
+      path: { projectId: string };
       body: { handle: string; platform: string };
     }): Promise<PhotonUserItem>;
     /** Resolves to undefined when Photon accepts the creation asynchronously (202). */
     createOrGetSpace(input: {
-      path: { id: string };
+      path: { projectId: string };
       query?: { actorId?: string };
       headers?: PhotonIdempotencyHeaders;
       body: { platform: string; participantIds: string[] };
     }): Promise<{ id: string; platform: string } | undefined>;
     listUsers(input: {
-      path: { id: string };
+      path: { projectId: string };
       query?: { platform?: string; pageSize?: number; pageToken?: string };
     }): Promise<{ items: PhotonUserItem[]; nextPageToken?: string }>;
     platforms: {
@@ -318,10 +320,16 @@ export interface PhotonRuntimeBundle {
 
 export type PhotonRuntimeLoader = () => Promise<PhotonRuntimeBundle>;
 
-const defaultPhotonLoader: PhotonRuntimeLoader = async () => {
+export async function loadPhotonApi(): Promise<PhotonApiModule> {
   const apiSpec = '@photon-ai/api';
+  const { Photon } = await import(`${apiSpec}/${PHOTON_API_VERSION}`);
+  const { ApiError, ResponseValidationError } = await import(apiSpec);
+  return { Photon, ApiError, ResponseValidationError };
+}
+
+const defaultPhotonLoader: PhotonRuntimeLoader = async () => {
   const socketSpec = 'socket.io-client';
-  const api = (await import(apiSpec)) as unknown as PhotonApiModule;
+  const api = await loadPhotonApi();
   const socketIo = (await import(socketSpec)) as unknown as PhotonSocketModule;
   return { api, socketIo };
 };
@@ -1191,7 +1199,7 @@ export function createPhotonV2Adapter(
     let pageToken: string | undefined;
     do {
       const page = await client.projects.listUsers({
-        path: { id: config.projectId },
+        path: { projectId: config.projectId },
         query: { platform, pageSize: 100, ...(pageToken ? { pageToken } : {}) },
       });
       const agent = page.items.find((u) => u.kind === 'agent' && u.platform === platform);
@@ -1215,7 +1223,7 @@ export function createPhotonV2Adapter(
           r.abilities.includes(platform)
         ) {
           return client.projects.createOrGetUser({
-            path: { id: config.projectId },
+            path: { projectId: config.projectId },
             body: { handle: phone, platform },
           });
         }
@@ -1237,7 +1245,7 @@ export function createPhotonV2Adapter(
     peerUserId: string,
   ): Promise<{ id: string; platform: string }> {
     const space = await client!.projects.createOrGetSpace({
-      path: { id: config.projectId },
+      path: { projectId: config.projectId },
       headers: { idempotencyKey: `nanoclaw-space:${platform}:${agentUserId}:${peerUserId}` },
       body: { platform, participantIds: [agentUserId, peerUserId] },
     });
@@ -1266,11 +1274,11 @@ export function createPhotonV2Adapter(
         const line = await findImessageLineForPeer(parsed.handle);
         if (!line) continue;
         const agentUser = await client.projects.createOrGetUser({
-          path: { id: config.projectId },
+          path: { projectId: config.projectId },
           body: { handle: line, platform: 'imessage' },
         });
         const peerUser = await client.projects.createOrGetUser({
-          path: { id: config.projectId },
+          path: { projectId: config.projectId },
           body: { handle: parsed.handle, platform: 'imessage' },
         });
         const space = await createOrGetDirectSpace('imessage', agentUser.id, peerUser.id);
@@ -1288,7 +1296,7 @@ export function createPhotonV2Adapter(
       if (!agentUser) continue;
       const peerHandle = platform === 'telegram' ? parsed.handle.replace(/^telegram:/, '') : parsed.handle;
       const peerUser = await client.projects.createOrGetUser({
-        path: { id: config.projectId },
+        path: { projectId: config.projectId },
         body: { handle: peerHandle, platform },
       });
       const space = await createOrGetDirectSpace(platform, agentUser.id, peerUser.id);
@@ -1361,7 +1369,7 @@ export function createPhotonV2Adapter(
     for (let attempt = 1; attempt <= MEDIA_READ_ATTEMPTS; attempt++) {
       try {
         const meta = await client.projects.getAttachment({
-          path: { id: config.projectId, attachmentId: ref.attachmentId },
+          path: { projectId: config.projectId, attachmentId: ref.attachmentId },
         });
         if (typeof meta.sizeBytes === 'number' && meta.sizeBytes > config.maxInlineAttachmentBytes) {
           const mb = (meta.sizeBytes / (1024 * 1024)).toFixed(1);
@@ -1371,7 +1379,7 @@ export function createPhotonV2Adapter(
           };
         }
         const blob = await client.projects.downloadAttachment({
-          path: { id: config.projectId, attachmentId: ref.attachmentId },
+          path: { projectId: config.projectId, attachmentId: ref.attachmentId },
         });
         const bytes = Buffer.from(await blob.arrayBuffer());
         if (bytes.byteLength > config.maxInlineAttachmentBytes) {
@@ -1413,7 +1421,7 @@ export function createPhotonV2Adapter(
       for (let i = 0; i < chunks.length; i++) {
         const sent = await callPhotonWrite(() =>
           client!.projects.sendMessage({
-            path: { id: config.projectId },
+            path: { projectId: config.projectId },
             headers: { idempotencyKey: `nanoclaw-send:${keyRoot}:${i}` },
             body: {
               spaceId: conversation.spaceId,
@@ -1446,13 +1454,13 @@ export function createPhotonV2Adapter(
         const contentType = inferContentType(safeName);
         const uploadBody = new File([new Uint8Array(file.data)], safeName, { type: contentType });
         const uploaded = await client!.projects.uploadAttachment({
-          path: { id: config.projectId },
+          path: { projectId: config.projectId },
           headers: { idempotencyKey: `nanoclaw-upload:${keyRoot}:${i}` },
           body: uploadBody,
         });
         const sent = await callPhotonWrite(() =>
           client!.projects.sendMessage({
-            path: { id: config.projectId },
+            path: { projectId: config.projectId },
             headers: { idempotencyKey: `nanoclaw-file:${keyRoot}:${i}` },
             body: {
               spaceId: conversation.spaceId,
@@ -1545,14 +1553,14 @@ export function createPhotonV2Adapter(
         if (parsed.platform === 'imessage') {
           if (!parsed.isGroup) {
             receipt = client.projects.markSpaceRead({
-              path: { id: config.projectId, spaceId: parsed.spaceId },
+              path: { projectId: config.projectId, spaceId: parsed.spaceId },
               query: { actorId: parsed.agentUserId },
               headers: { idempotencyKey: `nanoclaw-read:${parsed.messageId}` },
             });
           }
         } else {
           receipt = client.projects.sendMessage({
-            path: { id: config.projectId },
+            path: { projectId: config.projectId },
             headers: { idempotencyKey: `nanoclaw-read:${parsed.messageId}` },
             body: {
               spaceId: parsed.spaceId,
@@ -1728,24 +1736,26 @@ export function createPhotonV2Adapter(
           );
           return;
         }
-        if (ack.apiVersion && ack.apiVersion !== PHOTON_API_VERSION) {
-          log.warn('Photon: unexpected subscribe apiVersion', {
-            expected: PHOTON_API_VERSION,
-            received: ack.apiVersion,
-          });
+        if (ack.apiVersion !== PHOTON_API_VERSION) {
+          haltStream(`subscribe expected apiVersion ${PHOTON_API_VERSION}, received ${ack.apiVersion}`);
+          return;
         }
         subscribed = true;
         log.info('Photon event stream subscribed', {
           projectId: config.projectId,
           startSeq,
           connectionId: ack.connectionId,
-          apiVersion: ack.apiVersion ?? PHOTON_API_VERSION,
+          apiVersion: ack.apiVersion,
         });
       });
     });
 
     sock.on('delivery', (rawEvent: unknown, rawMeta: unknown) => {
-      if (shuttingDown) return;
+      if (shuttingDown || halted) return;
+      if (asRecord(rawEvent)?.apiVersion !== PHOTON_API_VERSION) {
+        haltStream(`delivery expected apiVersion ${PHOTON_API_VERSION}`);
+        return;
+      }
       const meta = asRecord(rawMeta);
       const seq = typeof meta?.seq === 'number' ? meta.seq : undefined;
       const deliveryEpoch = epoch;
@@ -1825,7 +1835,7 @@ export function createPhotonV2Adapter(
       } catch (err) {
         throw new Error(
           'Photon: @photon-ai/api and socket.io-client are not installed. ' +
-            'Run /add-photon (or `pnpm add @photon-ai/api@0.12.0 socket.io-client@4.8.4`) to enable the channel.',
+            'Run /add-photon (or `pnpm add @photon-ai/api@0.15.0 socket.io-client@4.8.4`) to enable the channel.',
           { cause: err },
         );
       }
@@ -1968,7 +1978,7 @@ export function createPhotonV2Adapter(
           return await withConversation(platformId, async (conversation) => {
             const sent = await callPhotonWrite(() =>
               client!.projects.sendMessage({
-                path: { id: config.projectId },
+                path: { projectId: config.projectId },
                 headers: {
                   idempotencyKey: `nanoclaw-react:${message.deliveryId ?? randomUUID()}`,
                 },
@@ -2017,7 +2027,7 @@ export function createPhotonV2Adapter(
         try {
           await withConversation(platformId, async (conversation) => {
             await client!.projects.sendMessage({
-              path: { id: config.projectId },
+              path: { projectId: config.projectId },
               body: {
                 spaceId: conversation.spaceId,
                 senderId: conversation.agentUserId,
@@ -2049,7 +2059,7 @@ export function createPhotonV2Adapter(
       try {
         await withConversation(platformId, async (conversation) => {
           await client!.projects.sendMessage({
-            path: { id: config.projectId },
+            path: { projectId: config.projectId },
             body: {
               spaceId: conversation.spaceId,
               senderId: conversation.agentUserId,

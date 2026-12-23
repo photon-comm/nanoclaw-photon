@@ -15,8 +15,8 @@ importers:
         specifier: ^1.9.0
         version: 1.9.0
       '@photon-ai/api':
-        specifier: 0.12.0
-        version: 0.12.0
+        specifier: 0.15.0
+        version: 0.15.0
       better-sqlite3:
         specifier: 13.2.0
         version: 13.2.0
@@ -350,8 +350,8 @@ packages:
   '@oxc-project/types@0.156.0':
     resolution: {integrity: sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw==}
 
-  '@photon-ai/api@0.12.0':
-    resolution: {integrity: sha512-mdJqGXp1SRGN55Lb8NYt5v6hmZVI5JW03AnLGmf3uvB/Wj4qHxbAmGlr+3VtS+5z/qeFM6S5/CK5yQV8ONXmLA==}
+  '@photon-ai/api@0.15.0':
+    resolution: {integrity: sha512-DRfj1TBRpOgCyPH5eagLJiLkgHaqh1O0nyhJgvR7vRo5SkQc+XV1UIh4qxoU2iyJyigo1Lwu+HdZ8fuazG+3bw==}
     engines: {node: '>=22'}
 
   '@rolldown/binding-android-arm-eabi@1.2.19':
@@ -1686,7 +1686,7 @@ snapshots:
 
   '@oxc-project/types@0.156.0': {}
 
-  '@photon-ai/api@0.12.0':
+  '@photon-ai/api@0.15.0':
     dependencies:
       '@opentelemetry/api': 1.10.0
       standardwebhooks: 1.4.1

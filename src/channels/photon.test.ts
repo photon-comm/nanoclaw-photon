@@ -275,6 +275,7 @@ function directMessage(o: {
   spaceKind?: 'direct' | 'group';
 }): unknown {
   return {
+    apiVersion: PHOTON_API_VERSION,
     type: 'message.received',
     data: {
       object: {
@@ -377,6 +378,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
     ({ platform, sentBy, expectedPlatformId, expectedSender }) => {
       const parsed = parsePhotonInboundEvent({
         id: 'evt_1',
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -403,6 +405,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
   it('parses group space messages, email multipart/alternative with subject, and filters echoes/signals', () => {
     // Group conversation uses group:<spaceId>
     const groupMsg = parsePhotonInboundEvent({
+      apiVersion: PHOTON_API_VERSION,
       type: 'message.received',
       data: {
         object: {
@@ -421,6 +424,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
 
     // Email multipart/alternative prefers plain text over HTML and prepends Subject
     const emailMsg = parsePhotonInboundEvent({
+      apiVersion: PHOTON_API_VERSION,
       type: 'message.received',
       data: {
         object: {
@@ -444,6 +448,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
 
     // Subject falls back to message-level metadata
     const emailMsgLevelSubject = parsePhotonInboundEvent({
+      apiVersion: PHOTON_API_VERSION,
       type: 'message.received',
       data: {
         object: {
@@ -465,6 +470,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
     // Ignores agent echoes and signal-only read/typing frames
     expect(
       parsePhotonInboundEvent({
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -481,6 +487,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
 
     expect(
       parsePhotonInboundEvent({
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -498,6 +505,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
     // Since the 2026-12 contract a human's typing indicator arrives as `typing` content
     expect(
       parsePhotonInboundEvent({
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -514,6 +522,7 @@ describe('Photon 2.0 handle normalization & event parsing', () => {
 
     // Stickers download like attachments; app cards fall back to their text
     const stickerAndApp = parsePhotonInboundEvent({
+      apiVersion: PHOTON_API_VERSION,
       type: 'message.received',
       data: {
         object: {
@@ -600,6 +609,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
       'delivery',
       {
         id: 'evt_42',
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -638,7 +648,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     ]);
     // iMessage direct chats mark the Space read via POST /spaces/{id}/read
     expect(client.projects.markSpaceRead).toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test', spaceId: 'pho_spc_dm_claudia' },
+      path: { projectId: 'pho_prj_test', spaceId: 'pho_spc_dm_claudia' },
       query: { actorId: 'pho_usr_agent_line' },
       headers: { idempotencyKey: 'nanoclaw-read:pho_msg_in_42' },
     });
@@ -657,6 +667,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     socket.fire(
       'delivery',
       {
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -684,7 +695,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     expect(outId).toMatch(/^pho_msg_out_/);
     expect(client.projects.uploadAttachment).toHaveBeenCalledTimes(1);
     expect(client.projects.sendMessage).toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       headers: { idempotencyKey: 'nanoclaw-send:outbox-row-99:0' },
       body: {
         spaceId: 'pho_spc_dm_claudia',
@@ -712,6 +723,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     socket.fire(
       'delivery',
       {
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -883,21 +895,21 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
 
     await adapter.deliver('photon:whatsapp_business:+14155550100', null, { kind: 'chat', content: { text: 'hi' } });
     expect(client.projects.createOrGetUser).toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       body: { handle: '+14155550002', platform: 'whatsapp_business' },
     });
     expect(client.projects.createOrGetUser).not.toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       body: { handle: '+14155550001', platform: 'whatsapp_business' },
     });
 
     await adapter.deliver('photon:sms:+14155550100', null, { kind: 'chat', content: { text: 'hi' } });
     expect(client.projects.createOrGetUser).toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       body: { handle: '+14155550001', platform: 'sms' },
     });
     expect(client.projects.createOrGetUser).not.toHaveBeenCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       body: { handle: '+14155550002', platform: 'sms' },
     });
 
@@ -1034,6 +1046,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     socket.fire(
       'delivery',
       {
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -1058,7 +1071,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     });
 
     expect(client.projects.sendMessage).toHaveBeenLastCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       headers: { idempotencyKey: 'nanoclaw-send:email-reply-1:0' },
       body: {
         spaceId: 'pho_spc_email_bob',
@@ -1101,7 +1114,7 @@ describe('Photon 2.0 ChannelAdapter lifecycle, checkpointing, and delivery', () 
     // Typing is sent as message content in the conversation's Space
     await adapter.setTyping?.('photon:imessage:+14155550100', null);
     expect(client.projects.sendMessage).toHaveBeenLastCalledWith({
-      path: { id: 'pho_prj_test' },
+      path: { projectId: 'pho_prj_test' },
       body: {
         spaceId: 'pho_spc_imessage_cold',
         senderId: 'pho_usr_imessage_16285550199',
@@ -1523,6 +1536,7 @@ describe('Photon 2.0 adapter inside the host', () => {
     socket.fire(
       'delivery',
       {
+        apiVersion: PHOTON_API_VERSION,
         type: 'message.received',
         data: {
           object: {
@@ -1553,7 +1567,7 @@ describe('Photon 2.0 adapter inside the host', () => {
 
     await vi.waitFor(() =>
       expect(client.projects.sendMessage).toHaveBeenCalledWith({
-        path: { id: 'pho_prj_test' },
+        path: { projectId: 'pho_prj_test' },
         headers: { idempotencyKey: 'nanoclaw-read:pho_msg_wa_1' },
         body: {
           spaceId: 'pho_spc_wa_dm',
@@ -1676,7 +1690,7 @@ describe('installed @photon-ai/api + socket.io-client contract', () => {
     let apiMod: Record<string, unknown> | null = null;
     let socketMod: Record<string, unknown> | null = null;
     try {
-      const apiSpec = '@photon-ai/api';
+      const apiSpec = `@photon-ai/api/${PHOTON_API_VERSION}`;
       const socketSpec = 'socket.io-client';
       apiMod = (await import(apiSpec)) as Record<string, unknown>;
       socketMod = (await import(socketSpec)) as Record<string, unknown>;

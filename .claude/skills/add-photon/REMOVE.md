@@ -10,6 +10,7 @@ Delete `import './photon.js';` from `src/channels/index.ts`.
 
 ```bash
 rm -f \
+  src/channels/photon-version.ts \
   src/channels/photon.ts \
   src/channels/photon.test.ts \
   src/channels/photon-registration.test.ts \
